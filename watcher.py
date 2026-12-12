@@ -3,20 +3,24 @@ import subprocess
 import sys
 
 
-def record_stream(channel: str, output: str = "stream.ts",
-                  retry: int = 30) -> str:
-    """Record a Twitch stream until it goes live. Returns path to recording."""
+def start_record(channel: str, output: str = "stream.ts", retry: int = 30) -> subprocess.Popen:
+    """Start recording a Twitch channel (waits for it to go live). Returns the process so it can be stopped."""
     url = f"https://twitch.tv/{channel}"
     cmd = [
-        "streamlink", url, "best",
+        sys.executable, "-m", "streamlink", url, "best",
         "-o", output,
         "--force",
         "--retry-streams", str(retry),
         "--stream-segment-threads", "1",
     ]
     print(f"[watcher] Recording: {url} -> {output}")
-    proc = subprocess.run(cmd, check=False)
-    if proc.returncode != 0:
+    return subprocess.Popen(cmd)
+
+
+def record_stream(channel: str, output: str = "stream.ts", retry: int = 30) -> str:
+    """Record until the stream ends. Returns path to recording."""
+    proc = start_record(channel, output, retry)
+    if proc.wait() != 0:
         print(f"[watcher] Streamlink exited {proc.returncode}", file=sys.stderr)
     return output
 

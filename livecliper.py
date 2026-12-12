@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from watcher import record_stream
+from watcher import start_record
 from hooks import process_clips
 
 
@@ -47,6 +47,20 @@ def load_config(path):
         with open(path, "r") as f:
             defaults.update(json.load(f))
     return defaults
+
+
+def stop_tree(proc):
+    """Stop a process and its children (yt-dlp starts ffmpeg; on Windows terminate() leaves ffmpeg running)."""
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
 
 
 class TwitchMonitor:
@@ -90,6 +104,7 @@ class YouTubeMonitor:
         out_dir = Path(self.config["output_dir"])
         self._chat_file = out_dir / "livechat.live_chat.json"
         self._chat_file.unlink(missing_ok=True)
+        self._chat_file.with_name(self._chat_file.name + ".part").unlink(missing_ok=True)
         self._running = True
         self._start = time.time()
         self._proc = subprocess.Popen(chat_download_cmd(self.url, str(out_dir / "livechat")),
@@ -101,11 +116,20 @@ class YouTubeMonitor:
 
     def _reader(self):
         from ytchat import parse_line
-        while self._running and not self._chat_file.exists():
+        # yt-dlp writes the chat to a .part file while the stream is live
+        part = self._chat_file.with_name(self._chat_file.name + ".part")
+        waited = 0.0
+        while self._running and not (self._chat_file.exists() or part.exists()):
+            if self._proc.poll() is not None or waited > 60:
+                print("[yt-chat] No live chat found for this stream (chat may be off). No spikes can be detected.",
+                      file=sys.stderr)
+                return
             time.sleep(0.5)
+            waited += 0.5
         if not self._running:
             return
-        with open(self._chat_file, encoding="utf-8") as f:
+        path = part if part.exists() else self._chat_file
+        with open(path, encoding="utf-8") as f:
             while self._running:
                 line = f.readline()
                 if not line:
@@ -137,12 +161,7 @@ class YouTubeMonitor:
 
     def stop(self):
         self._running = False
-        if self._proc:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:
-                pass
+        stop_tree(self._proc)
 
 
 def main():
@@ -168,6 +187,8 @@ def main():
         return
 
     proc = None  # recording process (YouTube live mode); Twitch records in its own thread
+    # Twitch records MPEG-TS; YouTube live needs separate video+audio merged, so it records a growing MKV
+    stream_path = out_dir / ("stream.mkv" if args.youtube else "stream.ts")
 
     clips = []
     seen = set()
@@ -187,7 +208,7 @@ def main():
             print(f"\n[main] Spike at t={stream_ts:.0f}s -> clip #{idx}")
             from cutter import cut_clip
             result = cut_clip(
-                str(out_dir / "stream.ts"),
+                str(stream_path),
                 stream_ts,
                 clip_before=config["clip_before_seconds"],
                 clip_after=config["clip_after_seconds"],
@@ -209,14 +230,16 @@ def main():
         chat_thread = monitor.start()
 
         print(f"[main] Recording YouTube stream: {url}")
-        stream_file = out_dir / "stream.ts"
+        stream_file = stream_path
+        stream_file.unlink(missing_ok=True)
 
         # Use yt-dlp to pipe stream to file
         from ytchat import ytdlp_cmd
         proc = subprocess.Popen(ytdlp_cmd() + [
             "--allow-dynamic-mpd",
-            "-f", "bestvideo+bestaudio/best",
-            "--hls-use-mpegts",
+            # live YouTube has separate video and audio: merge into an MKV that ffmpeg can cut while it grows
+            "-f", "bv*[height<=1080]+ba/b",
+            "--merge-output-format", "mkv", "--no-part",
             "-o", str(stream_file),
             url,
         ])
@@ -238,6 +261,8 @@ def main():
             print(f"[main] Stream started ({size_kb} KB)")
         else:
             print("[main] ERROR: Could not start recording.", file=sys.stderr)
+            monitor.stop()
+            stop_tree(proc)
             sys.exit(1)
 
         monitor_type = "YouTube"
@@ -250,13 +275,8 @@ def main():
         chat_thread = monitor.start()
 
         print(f"[main] Watching Twitch: {channel}")
-        stream_file = out_dir / "stream.ts"
-
-        def run_watch():
-            record_stream(channel, str(stream_file))
-
-        watch_thread = threading.Thread(target=run_watch, daemon=True)
-        watch_thread.start()
+        stream_file = stream_path
+        proc = start_record(channel, str(stream_file))   # stopped with the rest on shutdown
 
         print("[main] Waiting for stream to go live...")
         retries = 0
@@ -265,6 +285,8 @@ def main():
             retries += 1
             if retries > 60:
                 print("[main] Timeout waiting for stream.", file=sys.stderr)
+                monitor.stop()
+                stop_tree(proc)
                 sys.exit(1)
         size_kb = stream_file.stat().st_size // 1024
         print(f"[main] Stream ready ({size_kb} KB)")
@@ -277,12 +299,7 @@ def main():
         print("\n[main] Shutting down...")
         if hasattr(monitor, 'stop'):
             monitor.stop()
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+        stop_tree(proc)
         if clips:
             json_path = out_dir / "clips.json"
             with open(json_path, "w") as f:
