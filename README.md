@@ -35,7 +35,16 @@ python livecliper.py CHANNEL_NAME
 python livecliper.py CHANNEL_NAME --test 120   # record for 2 min, then stop
 ```
 
-### YouTube
+### YouTube VOD (a finished stream with chat replay)
+
+```bash
+python livecliper.py "https://www.youtube.com/watch?v=VIDEO_ID" --vod --max-clips 3
+```
+
+Downloads the chat replay, finds the moments where chat jumped (3x the recent average by default), downloads only those
+minutes of video and cuts a clip for each. Needs [Node.js](https://nodejs.org) installed, which yt-dlp uses for YouTube.
+
+### YouTube live
 
 ```bash
 python livecliper.py https://youtube.com/watch?v=STREAM_ID --youtube

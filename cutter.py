@@ -127,6 +127,7 @@ def cut_clip(stream_file: str, spike_time: float,
 
     # Step 3: Whisper transcription
     caption_text = ""
+    timed = []
     if has_audio:
         try:
             import whisper
@@ -137,6 +138,7 @@ def cut_clip(stream_file: str, spike_time: float,
             res = model.transcribe(str(audio_file), language=lang, fp16=False)
             segments = [s for s in res["segments"] if s["text"].strip()]
             caption_text = " ".join(s["text"].strip() for s in segments)
+            timed = [{"start": round(s["start"], 2), "end": round(s["end"], 2), "text": s["text"].strip()} for s in segments]
             if segments:
                 _write_srt(str(srt_file), segments)
             print(f"[cutter] Whisper done ({res.get('language', '?')}): {len(segments)} segments")
@@ -208,6 +210,8 @@ def cut_clip(stream_file: str, spike_time: float,
         "file": str(final),
         "spike_time": spike_time,
         "caption_text": caption_text,
+        "segments": timed,
+        "spike_offset": spike_time - start,
     }
 
 

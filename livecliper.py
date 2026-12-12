@@ -69,10 +69,7 @@ class TwitchMonitor:
 
 
 class YouTubeMonitor:
-    """Chat monitor for YouTube livestreams.
-
-    Tries yt-dlp to watch chat events. Falls back gracefully if unavailable.
-    """
+    """Chat monitor for YouTube live streams: yt-dlp writes the live chat to a file and we follow it."""
 
     def __init__(self, url, config):
         self.url = url
@@ -82,72 +79,61 @@ class YouTubeMonitor:
         self._running = False
         self._proc = None
         self._lock = threading.Lock()
+        self._start = 0.0
+        self._last_spike = -1e9
 
     def on_spike(self, callback):
         self.spike_callback = callback
 
     def start(self):
+        from ytchat import chat_download_cmd
+        out_dir = Path(self.config["output_dir"])
+        self._chat_file = out_dir / "livechat.live_chat.json"
+        self._chat_file.unlink(missing_ok=True)
         self._running = True
-        cmd = [
-            "yt-dlp", "--no-download", "--simulate",
-            "--print", "chat.message",
-            self.url,
-        ]
-        print(f"[yt-chat] Watching: {self.url}")
-        try:
-            self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1,
-            )
-        except Exception as e:
-            print(f"[yt-chat] Cannot extract live chat ({e})", file=sys.stderr)
-            print("[yt-chat] Will rely on stream activity detection instead.")
-            self._running = False
-            return None
-
+        self._start = time.time()
+        self._proc = subprocess.Popen(chat_download_cmd(self.url, str(out_dir / "livechat")),
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"[yt-chat] Watching chat: {self.url}")
         t = threading.Thread(target=self._reader, daemon=True)
         t.start()
         return t
 
     def _reader(self):
-        buf = ""
-        while self._running:
-            line = self._proc.stdout.readline()
-            if not line and self._proc.poll() is not None:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            ts = time.time()
-            with self._lock:
-                self._messages.append(ts)
-            cutoff = ts - self.config["window_seconds"] * 4
-            with self._lock:
-                self._messages[:] = [t for t in self._messages if t > cutoff]
-            if len(self._messages) >= 5:
-                self._check_spikes()
+        from ytchat import parse_line
+        while self._running and not self._chat_file.exists():
+            time.sleep(0.5)
+        if not self._running:
+            return
+        with open(self._chat_file, encoding="utf-8") as f:
+            while self._running:
+                line = f.readline()
+                if not line:
+                    time.sleep(0.3)
+                    continue
+                n = len(parse_line(line))
+                if not n:
+                    continue
+                now = time.time()
+                step = self.config["window_seconds"]
+                with self._lock:
+                    self._messages += [now] * n
+                    self._messages[:] = [t for t in self._messages if t > now - step * 7]
+                self._check_spikes(now)
 
-    def _check_spikes(self):
-        now = time.time()
+    def _check_spikes(self, now):
         step = self.config["window_seconds"]
         with self._lock:
             recent = list(self._messages)
-        if len(recent) < 5:
-            return
-        windows = []
-        base = int(now // step) * step
-        for offset in range(-6, 0):
-            ws = base + offset * step
-            count = sum(1 for t in recent if ws <= t < ws + step)
-            windows.append(count)
-        if not windows:
-            return
-        avg = sum(windows) / len(windows)
-        cur = sum(1 for t in recent if base <= t < base + step)
-        if avg > 0 and cur >= avg * self.config["spike_multiplier"] and cur > 5:
-            print(f"[yt-chat] SPIKE: {cur} msgs/{step}s (avg={avg:.1f})")
+        cur = sum(1 for t in recent if t > now - step)
+        prev = [sum(1 for t in recent if now - step * (k + 1) < t <= now - step * k) for k in range(1, 7)]
+        avg = sum(prev) / len(prev)
+        if cur > 5 and cur >= self.config["spike_multiplier"] * max(avg, 1) and now - self._last_spike > step * 3:
+            self._last_spike = now
+            elapsed = now - self._start          # seconds into our recording, like the Twitch monitor
+            print(f"[yt-chat] SPIKE: {cur} msgs/{step}s (avg={avg:.1f}) at {elapsed:.0f}s")
             if self.spike_callback:
-                self.spike_callback(base)
+                self.spike_callback(elapsed)
 
     def stop(self):
         self._running = False
@@ -167,11 +153,21 @@ def main():
                         help="Run N seconds then exit (for testing)")
     parser.add_argument("--youtube", action="store_true",
                         help="Treat TARGET as a YouTube URL")
+    parser.add_argument("--vod", action="store_true",
+                        help="TARGET is a finished stream (YouTube VOD with chat replay): clip its chat spikes")
+    parser.add_argument("--max-clips", type=int, default=3, help="VOD mode: how many clips to make")
     args = parser.parse_args()
 
     config = load_config(args.config)
     out_dir = Path(config["output_dir"])
     out_dir.mkdir(exist_ok=True)
+
+    if args.vod:
+        from vod import run_vod
+        run_vod(args.target, config, max_clips=args.max_clips)
+        return
+
+    proc = None  # recording process (YouTube live mode); Twitch records in its own thread
 
     clips = []
     seen = set()
@@ -216,8 +212,9 @@ def main():
         stream_file = out_dir / "stream.ts"
 
         # Use yt-dlp to pipe stream to file
-        proc = subprocess.Popen([
-            "yt-dlp", "--allow-dynamic-mpd",
+        from ytchat import ytdlp_cmd
+        proc = subprocess.Popen(ytdlp_cmd() + [
+            "--allow-dynamic-mpd",
             "-f", "bestvideo+bestaudio/best",
             "--hls-use-mpegts",
             "-o", str(stream_file),
@@ -275,26 +272,6 @@ def main():
 
     print(f"[main] {monitor_type} monitor active. Clips dir: {out_dir.absolute()}")
     print("[main] Press Ctrl+C to stop.\n")
-
-    def shutdown(signum=None, frame=None):
-        print("\n[main] Shutting down...")
-        if hasattr(monitor, 'stop'):
-            monitor.stop()
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        if clips:
-            json_path = out_dir / "clips.json"
-            with open(json_path, "w") as f:
-                json.dump(clips, f, indent=2)
-            process_clips(str(json_path), str(out_dir / "clips.csv"), str(out_dir))
-            print(f"[main] {len(clips)} clip(s) processed -> clips.csv")
-        else:
-            print("[main] No clips captured.")
-
-    proc = None  # Only set in YouTube mode; Twitch uses record_stream directly
 
     def shutdown(signum=None, frame=None):
         print("\n[main] Shutting down...")

@@ -17,6 +17,20 @@ def read_captions(srt_path: str) -> str:
     return text.strip()
 
 
+def hook_from_segments(segments: list, spike_offset: float) -> str:
+    """The line being said when chat exploded (or the closest one), as a hook of at most 8 words."""
+    if not segments:
+        return ""
+    seg = min(segments, key=lambda s: 0 if s["start"] <= spike_offset <= s["end"]
+              else min(abs(s["start"] - spike_offset), abs(s["end"] - spike_offset)))
+    words = seg["text"].replace("\n", " ").split()
+    if not words:
+        return ""
+    hook = " ".join(words[:8]).rstrip(".,;:")
+    hook = hook[0].upper() + hook[1:]
+    return hook + ("…" if len(words) > 8 else ("" if hook[-1] in "!?" else "."))
+
+
 def write_hook(caption_text: str) -> str:
     """Write a first-line hook under 8 words from caption text ("" when the clip has no speech)."""
     if not caption_text.strip():
@@ -56,7 +70,7 @@ def process_clips(clips_json: str, output_csv: str, captions_dir: str = ""):
             if captions_dir and not os.path.exists(srt_path):
                 srt_path = os.path.join(captions_dir, os.path.basename(srt_path))
             caption_text = read_captions(srt_path)
-        hook = write_hook(caption_text)
+        hook = hook_from_segments(clip.get("segments", []), clip.get("spike_offset", 0)) or write_hook(caption_text)
         if not hook:
             print(f"[hooks] Clip {n} has no speech - title set to 'Clip {n}', hook left empty")
         title, caption, hashtags = write_title_and_caption(hook, caption_text, n)
