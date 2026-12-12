@@ -1,0 +1,8 @@
+# recordings and clips stay local (they contain other people's streams)
+clips/
+test_clips/
+*.ts
+*.mp4
+__pycache__/
+*.pyc
+.venv/
