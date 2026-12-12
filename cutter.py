@@ -81,7 +81,8 @@ def cut_clip(stream_file: str, spike_time: float,
              clip_before: int = 20, clip_after: int = 10,
              output: str = "clip.mp4",
              whisper_model: str = "small",
-             loudnorm: bool = True) -> dict | None:
+             loudnorm: bool = True,
+             whisper_language: str | None = None) -> dict | None:
     """Cut a 9:16 clip around spike_time with Whisper captions burned in."""
     # Work in absolute paths
     out_path = Path(output).resolve()
@@ -113,10 +114,10 @@ def cut_clip(stream_file: str, spike_time: float,
     # Step 2: Extract audio for Whisper (only if present)
     has_audio = False
     audio_check = subprocess.run(
-        [FP, "-v", "quiet", "-show_streams", "-of", "csv=p=0", str(out_path)],
+        [FP, "-v", "quiet", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(out_path)],
         capture_output=True, text=True, timeout=5
     )
-    if "a:" in audio_check.stdout:
+    if audio_check.stdout.strip():
         has_audio = True
         subprocess.run([
             FF, "-i", str(out_path), "-vn",
@@ -131,26 +132,38 @@ def cut_clip(stream_file: str, spike_time: float,
             import whisper
             print("[cutter] Loading whisper model...")
             model = whisper.load_model(whisper_model)
-            res = model.transcribe(str(audio_file), language="en")
-            caption_text = " ".join(s["text"].strip() for s in res["segments"])
-            _write_srt(str(srt_file), res["segments"])
-            print(f"[cutter] Whisper done: {len(res['segments'])} segments")
+            # None / "auto" lets Whisper detect the stream's language (Telugu, Hindi, English...)
+            lang = None if not whisper_language or whisper_language == "auto" else whisper_language
+            res = model.transcribe(str(audio_file), language=lang, fp16=False)
+            segments = [s for s in res["segments"] if s["text"].strip()]
+            caption_text = " ".join(s["text"].strip() for s in segments)
+            if segments:
+                _write_srt(str(srt_file), segments)
+            print(f"[cutter] Whisper done ({res.get('language', '?')}): {len(segments)} segments")
+            if not segments:
+                print("[cutter] No speech found in this clip - it will have no captions", file=sys.stderr)
         except ImportError:
             print("[cutter] whisper not installed — skipping captions", file=sys.stderr)
         finally:
             if audio_file.exists():
                 audio_file.unlink(missing_ok=True)
 
-    # Step 4: Burn captions into video
+    # Step 4: Burn captions into video.
+    # Run ffmpeg inside the clip folder and pass the .srt by name: a full Windows path (E:\\...)
+    # breaks the subtitles filter because of the drive-letter colon.
+    burned = False
     if srt_file.exists():
-        vf = (f"subtitles='{srt_file}'"
+        vf = (f"subtitles={srt_file.name}"
               f":force_style='FontName=Arial,FontSize=20,"
               f"PrimaryColour=&H00FFFFFF,BorderStyle=3,"
               f"Outline=1,Shadow=0,MarginV=30'")
-        cmd = [FF, "-i", str(out_path), "-vf", vf, "-c:a", "copy", str(final), "-y"]
-    else:
-        cmd = [FF, "-i", str(out_path), "-c", "copy", str(final), "-y"]
-    subprocess.run(cmd, capture_output=True)
+        r = subprocess.run([FF, "-i", out_path.name, "-vf", vf, "-c:a", "copy", final.name, "-y"],
+                           capture_output=True, text=True, cwd=str(tmp_dir))
+        burned = r.returncode == 0 and final.exists() and final.stat().st_size > 0
+        if not burned:
+            print(f"[cutter] Could not burn captions, keeping the clip without them: {r.stderr[-300:]}", file=sys.stderr)
+    if not burned:
+        subprocess.run([FF, "-i", str(out_path), "-c", "copy", str(final), "-y"], capture_output=True)
     out_path.unlink(missing_ok=True)
     srt_file.unlink(missing_ok=True)
 

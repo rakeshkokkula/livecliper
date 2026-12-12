@@ -18,7 +18,9 @@ def read_captions(srt_path: str) -> str:
 
 
 def write_hook(caption_text: str) -> str:
-    """Write a first-line hook under 8 words from caption text."""
+    """Write a first-line hook under 8 words from caption text ("" when the clip has no speech)."""
+    if not caption_text.strip():
+        return ""
     sentences = re.split(r'[.!?]+', caption_text)
     for s in sentences:
         s = s.strip()
@@ -29,11 +31,12 @@ def write_hook(caption_text: str) -> str:
     return " ".join(words).capitalize().rstrip(".,;:") + "."
 
 
-def write_title_and_caption(hook: str, caption_text: str):
+def write_title_and_caption(hook: str, caption_text: str, index: int = 1):
     """Create title, caption and hashtags."""
+    if not hook:
+        return f"Clip {index}", "", ["#clips", "#livestream", "#highlights", "#shorts", "#reels", "#tiktok"]
     title = hook.upper() if len(hook) < 40 else hook[:37] + "..."
-    caption_lines = caption_text.split("\n")
-    caption = caption_lines[0][:150] if caption_lines else hook
+    caption = caption_text.strip().split("\n")[0][:150] or hook
     hashtags = ["#clips", "#livestream", "#highlights", "#shorts", "#reels", "#tiktok"]
     return title, caption, hashtags
 
@@ -45,14 +48,18 @@ def process_clips(clips_json: str, output_csv: str, captions_dir: str = ""):
         clips = json.load(f)
 
     rows = []
-    for clip in clips:
-        # Look for SRT next to the final mp4
-        srt_path = clip["file"].replace("_final.mp4", ".srt")
-        if captions_dir and not os.path.exists(srt_path):
-            srt_path = os.path.join(captions_dir, os.path.basename(clip["file"]).replace("_final.mp4", ".srt"))
-        caption_text = read_captions(srt_path)
+    for n, clip in enumerate(clips, 1):
+        # The cutter saves the Whisper transcript with each clip; an .srt next to the clip is a fallback.
+        caption_text = clip.get("caption_text", "")
+        if not caption_text:
+            srt_path = clip["file"].rsplit("_final", 1)[0] + ".srt"
+            if captions_dir and not os.path.exists(srt_path):
+                srt_path = os.path.join(captions_dir, os.path.basename(srt_path))
+            caption_text = read_captions(srt_path)
         hook = write_hook(caption_text)
-        title, caption, hashtags = write_title_and_caption(hook, caption_text)
+        if not hook:
+            print(f"[hooks] Clip {n} has no speech - title set to 'Clip {n}', hook left empty")
+        title, caption, hashtags = write_title_and_caption(hook, caption_text, n)
         rows.append({
             "clip": clip["file"],
             "start": round(clip["start"], 1),

@@ -57,11 +57,16 @@ python livecliper.py https://youtube.com/watch?v=STREAM_ID --youtube --test 120
   "clip_before_seconds": 20,
   "clip_after_seconds": 10,
   "whisper_model": "small",
+  "whisper_language": "auto",
   "output_dir": "clips"
 }
 ```
 
 Whisper models: `tiny` (fastest), `base`, `small` (default), `medium`.
+
+`whisper_language`: `auto` (default) detects the stream's language. Set it (e.g. `te`, `hi`, `en`) if detection picks the wrong one.
+
+If a clip has no speech, its title is `Clip N` and the hook is left empty.
 
 ## Important
 

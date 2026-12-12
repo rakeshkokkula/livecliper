@@ -38,6 +38,7 @@ def load_config(path):
         "clip_after_seconds": 10,
         "aspect_ratio": "9:16",
         "whisper_model": "small",
+        "whisper_language": "auto",
         "audio_sample_rate": 16000,
         "output_dir": "clips",
         "min_clip_duration": 15,
@@ -196,6 +197,7 @@ def main():
                 clip_after=config["clip_after_seconds"],
                 output=str(clip_path),
                 whisper_model=config["whisper_model"],
+                whisper_language=config.get("whisper_language", "auto"),
                 loudnorm=True,
             )
             if result:
